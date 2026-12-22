@@ -3,7 +3,7 @@ using SoluteTransport;
 namespace SoluteTransport.Tests;
 
 /// <summary>
-/// Compares <see cref="Stream"/> with closed-form solutions of the OTIS
+/// Compares <see cref="Reach"/> with analytical solutions of the OTIS
 /// equations (Runkel 1998; Runkel 1996) on reaches long enough that the
 /// downstream boundary does not affect the compared segments.
 /// </summary>
@@ -16,18 +16,18 @@ public class AnalyticalSolutionTests
     private const double Dx = 0.5;
     private const double Dt = 0.5;
 
-    private static StreamParameters Conservative() =>
+    private static ReachParameters TransportOnly() =>
         new(A: A, AS: 0.1, CL: 0.0, D: D, Q: Q, QLin: 0.0,
-            Alpha: 0.0, ChatS: 0.0, Kd: 0.0, Lambda: 0.0, LambdaS: 0.0,
+            Alpha: 0.0, CHatS: 0.0, Kd: 0.0, Lambda: 0.0, LambdaS: 0.0,
             LambdaHat: 0.0, LambdaHatS: 0.0, Rho: 0.0);
 
     private static double X(int segment) => (segment + 0.5) * Dx;
 
-    private static double[] Pulse(double concentration, double duration, double totalDuration)
+    private static double[] Load(double concentration, double loadDuration, double duration)
     {
-        int levels = (int)Math.Round(totalDuration / Dt) + 1;
-        return Enumerable.Range(0, levels)
-            .Select(j => j * Dt <= duration ? concentration : 0.0)
+        int timeLevelCount = (int)Math.Round(duration / Dt) + 1;
+        return Enumerable.Range(0, timeLevelCount)
+            .Select(j => j * Dt <= loadDuration ? concentration : 0.0)
             .ToArray();
     }
 
@@ -75,23 +75,23 @@ public class AnalyticalSolutionTests
     }
 
     [Theory]
-    [InlineData(0.0, 250.0)]   // conservative, load still on
-    [InlineData(0.0, 60.0)]    // conservative, load switched off
+    [InlineData(0.0, 250.0)]   // no decay, load still on
+    [InlineData(0.0, 60.0)]    // no decay, load switched off
     [InlineData(1e-3, 60.0)]   // with first-order decay
     public void FiniteDurationLoad_MatchesRunkel1996(double lambda, double tau)
     {
         const double length = 300, duration = 200, c0 = 1.0;
-        var p = Conservative() with { Lambda = lambda };
-        var result = new Stream(length, duration, Dt, Dx, Pulse(c0, tau, duration), p)
-            .SimulateAdvectionAndDispersion();
+        var p = TransportOnly() with { Lambda = lambda };
+        var result = new Reach(length, duration, Dt, Dx, Load(c0, tau, duration), p)
+            .Simulate();
 
-        int last = result.C.GetLength(1) - 1;
-        double t = last * Dt;
+        int finalTimeLevel = result.C.GetLength(1) - 1;
+        double t = finalTimeLevel * Dt;
         double maxError = 0;
         for (int i = 0; X(i) <= 150; i++)
         {
             maxError = Math.Max(maxError,
-                Math.Abs(result.C[i, last] - FiniteDurationLoad(X(i), t, c0, tau, lambda)));
+                Math.Abs(result.C[i, finalTimeLevel] - FiniteDurationLoad(X(i), t, c0, tau, lambda)));
         }
 
         Assert.True(maxError < 0.01, $"max |C - analytical| = {maxError}");
@@ -100,8 +100,8 @@ public class AnalyticalSolutionTests
     [Fact]
     public void ZeroUpstreamConcentration_StaysZero()
     {
-        var p = Conservative() with { Alpha = 1e-3, Kd = 0.1, LambdaHat = 1e-3, Rho = 1.0 };
-        var result = new Stream(50, 100, Dt, Dx, [], p).SimulateAdvectionAndDispersion();
+        var p = TransportOnly() with { Alpha = 1e-3, Kd = 0.1, LambdaHat = 1e-3, Rho = 1.0 };
+        var result = new Reach(50, 100, Dt, Dx, [], p).Simulate();
 
         foreach (double value in result.C) Assert.Equal(0.0, value);
         foreach (double value in result.CS) Assert.Equal(0.0, value);
@@ -109,19 +109,19 @@ public class AnalyticalSolutionTests
     }
 
     [Fact]
-    public void ConstantInput_WithStorageAndSorption_ReachesUniformEquilibrium()
+    public void ConstantUpstreamConcentration_WithStorageAndSorption_ReachesUniformEquilibrium()
     {
         const double cbc = 2.0, kd = 0.3;
-        var p = Conservative() with { Alpha = 0.01, AS = 0.5, Kd = kd, LambdaHat = 0.01, Rho = 2.0 };
-        var result = new Stream(50, 10000, Dt, Dx, Pulse(cbc, double.MaxValue, 10000), p)
-            .SimulateAdvectionAndDispersion();
+        var p = TransportOnly() with { Alpha = 0.01, AS = 0.5, Kd = kd, LambdaHat = 0.01, Rho = 2.0 };
+        var result = new Reach(50, 10000, Dt, Dx, Load(cbc, double.MaxValue, 10000), p)
+            .Simulate();
 
-        int last = result.C.GetLength(1) - 1;
+        int finalTimeLevel = result.C.GetLength(1) - 1;
         for (int i = 0; i < result.C.GetLength(0); i++)
         {
-            Assert.Equal(cbc, result.C[i, last], 6);
-            Assert.Equal(cbc, result.CS[i, last], 6);
-            Assert.Equal(kd * cbc, result.CSed[i, last], 6);
+            Assert.Equal(cbc, result.C[i, finalTimeLevel], 6);
+            Assert.Equal(cbc, result.CS[i, finalTimeLevel], 6);
+            Assert.Equal(kd * cbc, result.CSed[i, finalTimeLevel], 6);
         }
     }
 
@@ -129,10 +129,10 @@ public class AnalyticalSolutionTests
     [InlineData("decay")]
     [InlineData("storage decay")]
     [InlineData("balanced lateral flow")]
-    public void ConstantInput_ReachesSteadyStateProfile(string process)
+    public void ConstantUpstreamConcentration_ReachesSteadyStateProfile(string process)
     {
         const double cbc = 1.0, alpha = 0.01, aS = 0.5, lambdaS = 0.005;
-        var p = Conservative();
+        var p = TransportOnly();
         double k, cInf = 0;
         switch (process)
         {
@@ -146,36 +146,36 @@ public class AnalyticalSolutionTests
                 k = alpha * aS * lambdaS / (alpha * A + aS * lambdaS);
                 break;
             default:
-                // Inflow and outflow balance, so Q is uniform along the reach.
+                // Inflow and outflow balance, so the flow rate is uniform along the reach.
                 p = p with { QLin = 0.001, QLout = 0.001, CL = 0.4 };
                 k = 0.001 / A;
                 cInf = 0.4;
                 break;
         }
 
-        var result = new Stream(400, 6000, Dt, Dx, Pulse(cbc, double.MaxValue, 6000), p)
-            .SimulateAdvectionAndDispersion();
+        var result = new Reach(400, 6000, Dt, Dx, Load(cbc, double.MaxValue, 6000), p)
+            .Simulate();
 
-        int last = result.C.GetLength(1) - 1;
+        int finalTimeLevel = result.C.GetLength(1) - 1;
         double maxError = 0;
         for (int i = 0; X(i) <= 200; i++)
         {
-            maxError = Math.Max(maxError, Math.Abs(result.C[i, last] - SteadyState(X(i), cbc, k, cInf)));
+            maxError = Math.Max(maxError, Math.Abs(result.C[i, finalTimeLevel] - SteadyState(X(i), cbc, k, cInf)));
         }
 
-        Assert.True(maxError < 1e-3, $"max |C - steady state| = {maxError}");
+        Assert.True(maxError < 1e-3, $"max |C - analytical| = {maxError}");
     }
 
     [Fact]
     public void LateralInflow_IncreasingFlow_MatchesSteadyStateProfile()
     {
-        // Q(x) = Q + qLIN x. With y = C - CL the steady state is
-        // D A y'' - Q(x) y' - qLIN y = 0, whose bounded solution is
-        // y ∝ exp(z²) erfc(z) with z = Q(x) / sqrt(2 qLIN D A).
+        // flow(x) = Q + QLin x. With y = C - CL the steady state is
+        // D A y'' - flow(x) y' - QLin y = 0, whose bounded solution is
+        // y ∝ exp(z²) erfc(z) with z = flow(x) / sqrt(2 QLin D A).
         const double cbc = 1.0, qLin = 0.003, cL = 0.4;
-        var p = Conservative() with { QLin = qLin, CL = cL };
-        var result = new Stream(400, 6000, Dt, Dx, Pulse(cbc, double.MaxValue, 6000), p)
-            .SimulateAdvectionAndDispersion();
+        var p = TransportOnly() with { QLin = qLin, CL = cL };
+        var result = new Reach(400, 6000, Dt, Dx, Load(cbc, double.MaxValue, 6000), p)
+            .Simulate();
 
         double scale = Math.Sqrt(2 * qLin * D * A);
         double Profile(double x)
@@ -184,29 +184,29 @@ public class AnalyticalSolutionTests
             return ExpErfc(z * z, z);
         }
 
-        int last = result.C.GetLength(1) - 1;
+        int finalTimeLevel = result.C.GetLength(1) - 1;
         double maxError = 0;
         for (int i = 0; X(i) <= 200; i++)
         {
-            double exact = cL + (cbc - cL) * Profile(X(i)) / Profile(0);
-            maxError = Math.Max(maxError, Math.Abs(result.C[i, last] - exact));
+            double analytical = cL + (cbc - cL) * Profile(X(i)) / Profile(0);
+            maxError = Math.Max(maxError, Math.Abs(result.C[i, finalTimeLevel] - analytical));
         }
 
-        Assert.True(maxError < 1e-3, $"max |C - steady state| = {maxError}");
+        Assert.True(maxError < 1e-3, $"max |C - analytical| = {maxError}");
     }
 
     [Fact]
-    public void LateralOutflow_LeavesConstantInputUnchanged()
+    public void LateralOutflow_LeavesConstantUpstreamConcentrationUnchanged()
     {
         const double cbc = 1.5;
-        var p = Conservative() with { QLout = 0.001 };
-        var result = new Stream(400, 4000, Dt, Dx, Pulse(cbc, double.MaxValue, 4000), p)
-            .SimulateAdvectionAndDispersion();
+        var p = TransportOnly() with { QLout = 0.001 };
+        var result = new Reach(400, 4000, Dt, Dx, Load(cbc, double.MaxValue, 4000), p)
+            .Simulate();
 
-        int last = result.C.GetLength(1) - 1;
+        int finalTimeLevel = result.C.GetLength(1) - 1;
         for (int i = 0; i < result.C.GetLength(0); i++)
         {
-            Assert.Equal(cbc, result.C[i, last], 6);
+            Assert.Equal(cbc, result.C[i, finalTimeLevel], 6);
         }
     }
 
@@ -214,44 +214,44 @@ public class AnalyticalSolutionTests
     public void DownstreamDispersiveFlux_MatchesSteadyStateProfile()
     {
         const double length = 50, cbc = 1.0, flux = -0.01;
-        var result = new Stream(length, 4000, Dt, Dx, Pulse(cbc, double.MaxValue, 4000), Conservative(), flux)
-            .SimulateAdvectionAndDispersion();
+        var result = new Reach(length, 4000, Dt, Dx, Load(cbc, double.MaxValue, 4000), TransportOnly(), flux)
+            .Simulate();
 
         // -U C' + D C'' = 0, C(0) = Cbc, D C'(L) = flux.
-        double Exact(double x) =>
+        double Analytical(double x) =>
             cbc + flux / U * (Math.Exp(U * (x - length) / D) - Math.Exp(-U * length / D));
 
-        int last = result.C.GetLength(1) - 1;
+        int finalTimeLevel = result.C.GetLength(1) - 1;
         double maxError = 0;
         for (int i = 0; i < result.C.GetLength(0); i++)
         {
-            maxError = Math.Max(maxError, Math.Abs(result.C[i, last] - Exact(X(i))));
+            maxError = Math.Max(maxError, Math.Abs(result.C[i, finalTimeLevel] - Analytical(X(i))));
         }
 
-        Assert.True(maxError < 1e-3, $"max |C - steady state| = {maxError}");
+        Assert.True(maxError < 1e-3, $"max |C - analytical| = {maxError}");
     }
 
     [Fact]
     public void TimeStepRefinement_ConvergesAtSecondOrder()
     {
-        // Smooth upstream input so the Crank-Nicolson error is O(dt²).
+        // Smooth upstream concentration so the Crank-Nicolson error is O(dt²).
         const double length = 50, duration = 400;
-        var p = Conservative() with
+        var p = TransportOnly() with
         {
             Alpha = 0.01, AS = 0.5, Lambda = 1e-3, LambdaS = 2e-3,
             Kd = 0.2, LambdaHat = 0.02, Rho = 1.5,
         };
 
-        double[,] Run(double dt)
+        double[,] MainChannel(double dt)
         {
-            int levels = (int)Math.Round(duration / dt) + 1;
-            double[] boundary = Enumerable.Range(0, levels)
+            int timeLevelCount = (int)Math.Round(duration / dt) + 1;
+            double[] upstreamConcentration = Enumerable.Range(0, timeLevelCount)
                 .Select(j => 1 - Math.Exp(-Math.Pow(j * dt / 50, 2)))
                 .ToArray();
-            return new Stream(length, duration, dt, Dx, boundary, p).SimulateAdvectionAndDispersion().C;
+            return new Reach(length, duration, dt, Dx, upstreamConcentration, p).Simulate().C;
         }
 
-        double[,] coarse = Run(2), medium = Run(1), fine = Run(0.5);
+        double[,] coarse = MainChannel(2), medium = MainChannel(1), fine = MainChannel(0.5);
         double e1 = 0, e2 = 0;
         for (int i = 0; i < coarse.GetLength(0); i++)
         {

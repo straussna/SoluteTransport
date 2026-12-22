@@ -1,10 +1,10 @@
 namespace SoluteTransport;
 
 /// <summary>
-/// One-dimensional stream transport model (OTIS, Runkel 1998) that solves the
-/// Advection-Dispersion Equation with lateral inflow, transient storage,
-/// streambed sorption and first-order decay by the Crank-Nicolson
-/// finite-difference method.
+/// One-dimensional solute transport model of a stream reach (OTIS, Runkel
+/// 1998) that solves the advection-dispersion equation with lateral inflow,
+/// transient storage, streambed sorption and first-order decay by the
+/// Crank-Nicolson finite-difference method.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -12,18 +12,18 @@ namespace SoluteTransport;
 /// <c>i</c> (0-based) is centred at <c>(i + 0.5) * dx</c>. Main-channel,
 /// storage-zone and streambed-sediment equations are decoupled as in
 /// Runkel (1998) equations (25)–(30), so each time step is one tridiagonal
-/// solve (Thomas algorithm) followed by explicit storage and sediment updates.
-/// The tridiagonal coefficients are constant in time, so the elimination
-/// factors are computed once; the simulation holds two time levels in memory
-/// and stores only the requested output levels.
+/// solve (Thomas algorithm) followed by direct storage-zone and
+/// streambed-sediment updates. The tridiagonal coefficients are constant in
+/// time, so the elimination factors are computed once; the simulation holds
+/// two time levels in memory and stores only the requested time levels.
 /// </para>
 /// <para>
-/// Flow is steady and varies along the reach by the water balance
-/// <c>dQ/dx = qLIN - qLOUT</c> (Runkel and Broshears 1991, equation A20).
-/// The flow rate at each segment centre follows Runkel and Broshears (1991),
-/// equation (31), starting from <c>Q</c> at the upstream boundary. Lateral
-/// outflow removes water at the main-channel concentration, so it changes
-/// the solute balance only through the flow rate.
+/// The flow rate is steady and changes along the reach by
+/// <c>QLin - QLout</c> per unit length (Runkel and Broshears 1991, equation
+/// A20). The flow rate at each segment centre follows Runkel and Broshears
+/// (1991), equation (31), starting from <c>Q</c> at the upstream boundary.
+/// Lateral outflow removes water at the main-channel concentration, so it
+/// changes the solute balance only through the flow rate.
 /// </para>
 /// <para>
 /// Boundary conditions follow Runkel and Broshears (1991), appendix B: the
@@ -33,60 +33,60 @@ namespace SoluteTransport;
 /// segment (equations B15–B18); a flux of zero is a zero-gradient condition.
 /// </para>
 /// </remarks>
-public class Stream
+public class Reach
 {
     private readonly int segmentCount;
     private readonly int timeStepCount;
-    private readonly double[] upstreamBoundary;
+    private readonly double[] upstreamConcentration;
 
     // Right-hand side of equation (17) at segment i:
-    //   explicitLower[i] C[i-1] + explicitCentre[i] C[i] + explicitUpper[i] C[i+1]
-    //   + storageWeight CS[i] + sedimentWeight Csed[i] + sourceTerm,
-    // plus upstreamTerm (Cbc[j] + Cbc[j+1]) in the first segment and
+    //   explicitLower[i] C[i-1] + explicitDiagonal[i] C[i] + explicitUpper[i] C[i+1]
+    //   + storageWeight CS[i] + sedimentWeight CSed[i] + sourceTerm,
+    // plus upstreamWeight (Cbc[j] + Cbc[j+1]) in the first segment and
     // downstreamTerm in the last.
     private readonly double[] explicitLower;
-    private readonly double[] explicitCentre;
+    private readonly double[] explicitDiagonal;
     private readonly double[] explicitUpper;
     private readonly double storageWeight;
     private readonly double sedimentWeight;
     private readonly double sourceTerm;
-    private readonly double upstreamTerm;
+    private readonly double upstreamWeight;
     private readonly double downstreamTerm;
 
     // Equations (25) and (26) as
-    //   CS[j+1]   = storageOld CS[j]     + storageFromC (C[j] + C[j+1]) + storageConstant
-    //   Csed[j+1] = sedimentOld Csed[j]  + sedimentFromC (C[j] + C[j+1]).
+    //   CS[j+1]   = storageOld CS[j]     + storageFromC (C[j] + C[j+1]) + storageTerm
+    //   CSed[j+1] = sedimentOld CSed[j]  + sedimentFromC (C[j] + C[j+1]).
     private readonly double storageOld;
     private readonly double storageFromC;
-    private readonly double storageConstant;
+    private readonly double storageTerm;
     private readonly double sedimentOld;
     private readonly double sedimentFromC;
 
     // Thomas-algorithm factors of the constant Crank-Nicolson matrix:
-    // sub-diagonal, modified super-diagonal and reciprocal pivots.
-    private readonly double[] subDiagonal;
+    // lower band, modified upper band and reciprocal pivots.
+    private readonly double[] implicitLower;
     private readonly double[] modifiedUpper;
     private readonly double[] reciprocalPivot;
 
     /// <summary>
-    /// Initialises a new stream transport model.
+    /// Initialises a new reach transport model.
     /// </summary>
-    /// <param name="streamLength">Total length of the stream reach (m); rounded to a whole number of segments.</param>
-    /// <param name="totalDuration">Total simulation duration (s); rounded to a whole number of time steps.</param>
-    /// <param name="dt">Time-step size (s).</param>
+    /// <param name="reachLength">Length of the reach (m); rounded to a whole number of segments.</param>
+    /// <param name="duration">Simulation duration (s); rounded to a whole number of time steps.</param>
+    /// <param name="dt">Time step (s).</param>
     /// <param name="dx">Segment length (m).</param>
-    /// <param name="upstreamBoundaryData">
-    /// Upstream-boundary solute concentration <c>Cbc</c> (kg/m³) at each time
-    /// level <c>j</c> (time <c>j * dt</c>). Values beyond the array length are
-    /// treated as zero.
+    /// <param name="upstreamConcentration">
+    /// Upstream concentration <c>Cbc</c> (kg/m³), the solute concentration at
+    /// the upstream boundary, at each time level <c>j</c> (time
+    /// <c>j * dt</c>). Values beyond the array length are treated as zero.
     /// </param>
-    /// <param name="parameters">Stream physical and chemical parameters.</param>
+    /// <param name="parameters">Physical and chemical parameters of the reach.</param>
     /// <param name="downstreamDispersiveFlux">
-    /// Dispersive flux <c>D ∂C/∂x</c> (kg/m²/s) at the downstream boundary
-    /// (DSBOUND); zero gives a zero-gradient boundary.
+    /// Downstream dispersive flux <c>D ∂C/∂x</c> (kg/m²/s) at the downstream
+    /// boundary (DSBOUND); zero gives a zero-gradient boundary.
     /// </param>
     /// <exception cref="ArgumentNullException">
-    /// Thrown when <paramref name="upstreamBoundaryData"/> or
+    /// Thrown when <paramref name="upstreamConcentration"/> or
     /// <paramref name="parameters"/> is <c>null</c>.
     /// </exception>
     /// <exception cref="ArgumentException">
@@ -98,16 +98,16 @@ public class Stream
     /// when D is zero while <paramref name="downstreamDispersiveFlux"/> is
     /// non-zero.
     /// </exception>
-    public Stream(
-        double streamLength,
-        double totalDuration,
+    public Reach(
+        double reachLength,
+        double duration,
         double dt,
         double dx,
-        double[] upstreamBoundaryData,
-        StreamParameters parameters,
+        double[] upstreamConcentration,
+        ReachParameters parameters,
         double downstreamDispersiveFlux = 0)
     {
-        ArgumentNullException.ThrowIfNull(upstreamBoundaryData);
+        ArgumentNullException.ThrowIfNull(upstreamConcentration);
         ArgumentNullException.ThrowIfNull(parameters);
         if (dx <= 0) throw new ArgumentException("dx must be positive.", nameof(dx));
         if (dt <= 0) throw new ArgumentException("dt must be positive.", nameof(dt));
@@ -121,23 +121,23 @@ public class Stream
         if (downstreamDispersiveFlux != 0 && parameters.D == 0)
             throw new ArgumentException("D must be positive when the downstream dispersive flux is non-zero.", nameof(downstreamDispersiveFlux));
 
-        segmentCount = (int)Math.Round(streamLength / dx);
-        timeStepCount = (int)Math.Round(totalDuration / dt);
+        segmentCount = (int)Math.Round(reachLength / dx);
+        timeStepCount = (int)Math.Round(duration / dt);
         if (segmentCount < 2)
-            throw new ArgumentException("streamLength must hold at least two segments of length dx.", nameof(streamLength));
+            throw new ArgumentException("reachLength must hold at least two segments of length dx.", nameof(reachLength));
         if (timeStepCount < 1)
-            throw new ArgumentException("totalDuration must be at least one time step.", nameof(totalDuration));
+            throw new ArgumentException("duration must be at least one time step.", nameof(duration));
 
-        StreamParameters p = parameters;
-        upstreamBoundary = upstreamBoundaryData;
+        ReachParameters p = parameters;
+        this.upstreamConcentration = upstreamConcentration;
 
         // Flow rate at segment centres, Runkel and Broshears (1991) equation (31),
-        // with equal segment lengths and uniform lateral flows.
-        double lateralNet = p.QLin - p.QLout;
+        // with equal segment lengths and uniform lateral inflow and outflow rates.
+        double netLateralInflow = p.QLin - p.QLout;
         double[] flow = new double[segmentCount];
         for (int i = 0; i < segmentCount; i++)
         {
-            flow[i] = p.Q + lateralNet * (i + 0.5) * dx;
+            flow[i] = p.Q + netLateralInflow * (i + 0.5) * dx;
         }
         if (flow[segmentCount - 1] < 0)
             throw new ArgumentException("QLout must not drain the flow rate below zero within the reach.", nameof(parameters));
@@ -145,33 +145,33 @@ public class Stream
         // Interior segments: Runkel (1998) equation (12).
         double[] adv = new double[segmentCount];
         double disp = p.D / (dx * dx);
-        // Transport operator L[C] = lower*C[i-1] + diag*C[i] + upper*C[i+1].
+        // Transport operator L[C] = lower*C[i-1] + diagonal*C[i] + upper*C[i+1].
         double[] lower = new double[segmentCount];
-        double[] diag = new double[segmentCount];
+        double[] diagonal = new double[segmentCount];
         double[] upper = new double[segmentCount];
         for (int i = 0; i < segmentCount; i++)
         {
             adv[i] = flow[i] / (2 * p.A * dx);
             lower[i] = adv[i] + disp;
-            diag[i] = -2 * disp;
+            diagonal[i] = -2 * disp;
             upper[i] = -adv[i] + disp;
         }
 
         // First segment: equations (B11) and (B14).
-        //   advection  -(Q[0] / A dx) ((C[0] + C[1]) / 2 - Cbc)
+        //   advection  -(flow[0] / A dx) ((C[0] + C[1]) / 2 - Cbc)
         //   dispersion (D / dx²) (C[1] - 3 C[0] + 2 Cbc)
         lower[0] = 0;
-        diag[0] = -adv[0] - 3 * disp;
+        diagonal[0] = -adv[0] - 3 * disp;
         upper[0] = -adv[0] + disp;
-        double upstreamWeight = 2 * adv[0] + 2 * disp;
+        double upstreamOperatorWeight = 2 * adv[0] + 2 * disp;
 
         // Last segment: equations (B16)–(B18), with C[N] = C[N-1] + dx DSBOUND / D.
-        //   advection  -(Q[N-1] / 2 A dx) (C[N-1] - C[N-2] + dx DSBOUND / D)
+        //   advection  -(flow[N-1] / 2 A dx) (C[N-1] - C[N-2] + dx DSBOUND / D)
         //   dispersion DSBOUND / dx - (D / dx²) (C[N-1] - C[N-2])
         int last = segmentCount - 1;
-        diag[last] = -adv[last] - disp;
+        diagonal[last] = -adv[last] - disp;
         upper[last] = 0;
-        double downstreamSource = downstreamDispersiveFlux == 0
+        double downstreamOperatorTerm = downstreamDispersiveFlux == 0
             ? 0
             : -flow[last] * downstreamDispersiveFlux / (2 * p.A * p.D) + downstreamDispersiveFlux / dx;
 
@@ -181,47 +181,46 @@ public class Stream
         double sedimentDenominator = 2 + dt * p.LambdaHat;
         storageOld = (2 - gamma - dt * p.LambdaHatS - dt * p.LambdaS) / storageDenominator;
         storageFromC = gamma / storageDenominator;
-        storageConstant = 2 * dt * p.LambdaHatS * p.ChatS / storageDenominator;
+        storageTerm = 2 * dt * p.LambdaHatS * p.CHatS / storageDenominator;
         sedimentOld = (2 - dt * p.LambdaHat) / sedimentDenominator;
         sedimentFromC = dt * p.LambdaHat * p.Kd / sedimentDenominator;
 
-        // Reaction part of F' (equation 29).
-        double lateral = p.QLin / p.A;
-        double sorption = p.Rho * p.LambdaHat;
-        double reaction = lateral
+        // Coefficient of C in F' (equation 29).
+        double inflowCoefficient = p.QLin / p.A;
+        double sorptionCoefficient = p.Rho * p.LambdaHat;
+        double lossCoefficient = inflowCoefficient
             + p.Alpha * (1 - storageFromC)
-            + sorption * (p.Kd - sedimentFromC)
+            + sorptionCoefficient * (p.Kd - sedimentFromC)
             + p.Lambda;
 
         // Equation (17): the implicit half on the left, the explicit half
-        // G[C, CS, Csed] (equation 15) and the known parts of equation (30)
+        // G[C, CS, CSed] (equation 15) and the known parts of equation (30)
         // on the right.
         double half = dt / 2;
         storageWeight = half * p.Alpha * (1 + storageOld);
-        sedimentWeight = half * sorption * (1 + sedimentOld);
-        sourceTerm = half * (2 * lateral * p.CL + p.Alpha * storageConstant);
-        upstreamTerm = half * upstreamWeight;
-        downstreamTerm = dt * downstreamSource;
+        sedimentWeight = half * sorptionCoefficient * (1 + sedimentOld);
+        sourceTerm = half * (2 * inflowCoefficient * p.CL + p.Alpha * storageTerm);
+        upstreamWeight = half * upstreamOperatorWeight;
+        downstreamTerm = dt * downstreamOperatorTerm;
 
         explicitLower = new double[segmentCount];
-        explicitCentre = new double[segmentCount];
+        explicitDiagonal = new double[segmentCount];
         explicitUpper = new double[segmentCount];
-        subDiagonal = new double[segmentCount];
+        implicitLower = new double[segmentCount];
         modifiedUpper = new double[segmentCount];
         reciprocalPivot = new double[segmentCount];
         for (int i = 0; i < segmentCount; i++)
         {
             explicitLower[i] = half * lower[i];
-            explicitCentre[i] = 1 - half * (reaction - diag[i]);
+            explicitDiagonal[i] = 1 - half * (lossCoefficient - diagonal[i]);
             explicitUpper[i] = half * upper[i];
 
-            double a = -half * lower[i];
-            double b = 1 + half * (reaction - diag[i]);
-            double c = -half * upper[i];
-            double pivot = i == 0 ? b : b - a * modifiedUpper[i - 1];
-            subDiagonal[i] = a;
+            double implicitDiagonal = 1 + half * (lossCoefficient - diagonal[i]);
+            double implicitUpper = -half * upper[i];
+            implicitLower[i] = -half * lower[i];
+            double pivot = i == 0 ? implicitDiagonal : implicitDiagonal - implicitLower[i] * modifiedUpper[i - 1];
             reciprocalPivot[i] = 1 / pivot;
-            modifiedUpper[i] = c / pivot;
+            modifiedUpper[i] = implicitUpper / pivot;
         }
     }
 
@@ -243,16 +242,17 @@ public class Stream
     /// storage-zone (CS) and streambed-sediment (CSed) concentrations at time
     /// levels 0 to <see cref="TimeStepCount"/>.
     /// </returns>
-    public SimulationResult SimulateAdvectionAndDispersion() =>
-        SimulateAdvectionAndDispersion(Enumerable.Range(0, timeStepCount + 1).ToArray());
+    public SimulationResult Simulate() =>
+        Simulate(Enumerable.Range(0, timeStepCount + 1).ToArray());
 
     /// <summary>
     /// Runs the simulation up to the last requested time level and returns
-    /// solute concentrations at every segment for the requested levels only.
+    /// solute concentrations at every segment for the requested time levels
+    /// only.
     /// </summary>
     /// <param name="timeLevels">
-    /// Strictly increasing time levels <c>j</c> (time <c>j * dt</c>), each
-    /// between 0 and <see cref="TimeStepCount"/> inclusive.
+    /// Requested time levels <c>j</c> (time <c>j * dt</c>), strictly
+    /// increasing, each between 0 and <see cref="TimeStepCount"/> inclusive.
     /// </param>
     /// <returns>
     /// A <see cref="SimulationResult"/> whose second index <c>k</c> is the
@@ -262,23 +262,23 @@ public class Stream
     /// Thrown when <paramref name="timeLevels"/> is <c>null</c>.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// Thrown when a time level is out of range or the levels are not
+    /// Thrown when a time level is out of range or the time levels are not
     /// strictly increasing.
     /// </exception>
-    public SimulationResult SimulateAdvectionAndDispersion(IReadOnlyList<int> timeLevels) =>
-        SimulateAdvectionAndDispersion(timeLevels, Enumerable.Range(0, segmentCount).ToArray());
+    public SimulationResult Simulate(IReadOnlyList<int> timeLevels) =>
+        Simulate(timeLevels, Enumerable.Range(0, segmentCount).ToArray());
 
     /// <summary>
     /// Runs the simulation up to the last requested time level and returns
     /// solute concentrations at the requested segments and time levels only.
     /// </summary>
     /// <param name="timeLevels">
-    /// Strictly increasing time levels <c>j</c> (time <c>j * dt</c>), each
-    /// between 0 and <see cref="TimeStepCount"/> inclusive.
+    /// Requested time levels <c>j</c> (time <c>j * dt</c>), strictly
+    /// increasing, each between 0 and <see cref="TimeStepCount"/> inclusive.
     /// </param>
     /// <param name="segments">
-    /// Segment indices, each between 0 and <see cref="SegmentCount"/> - 1, in
-    /// any order.
+    /// Requested segment indices, each between 0 and
+    /// <see cref="SegmentCount"/> - 1, in any order.
     /// </param>
     /// <returns>
     /// A <see cref="SimulationResult"/> whose first index <c>s</c> is the
@@ -290,18 +290,18 @@ public class Stream
     /// is <c>null</c>.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// Thrown when a time level or segment is out of range or the levels are
-    /// not strictly increasing.
+    /// Thrown when a time level or segment is out of range or the time levels
+    /// are not strictly increasing.
     /// </exception>
-    public SimulationResult SimulateAdvectionAndDispersion(IReadOnlyList<int> timeLevels, IReadOnlyList<int> segments)
+    public SimulationResult Simulate(IReadOnlyList<int> timeLevels, IReadOnlyList<int> segments)
     {
         ArgumentNullException.ThrowIfNull(timeLevels);
         ArgumentNullException.ThrowIfNull(segments);
-        for (int k = 0; k < timeLevels.Count; k++)
+        for (int m = 0; m < timeLevels.Count; m++)
         {
-            if (timeLevels[k] < 0 || timeLevels[k] > timeStepCount)
-                throw new ArgumentException($"Time level {timeLevels[k]} is outside 0 to {timeStepCount}.", nameof(timeLevels));
-            if (k > 0 && timeLevels[k] <= timeLevels[k - 1])
+            if (timeLevels[m] < 0 || timeLevels[m] > timeStepCount)
+                throw new ArgumentException($"Time level {timeLevels[m]} is outside 0 to {timeStepCount}.", nameof(timeLevels));
+            if (m > 0 && timeLevels[m] <= timeLevels[m - 1])
                 throw new ArgumentException("Time levels must be strictly increasing.", nameof(timeLevels));
         }
         foreach (int segment in segments)
@@ -310,49 +310,49 @@ public class Stream
                 throw new ArgumentException($"Segment {segment} is outside 0 to {segmentCount - 1}.", nameof(segments));
         }
 
-        int[] levels = timeLevels.ToArray();
+        int[] outputTimeLevels = timeLevels.ToArray();
         int[] outputSegments = segments.ToArray();
-        var resultC = new double[outputSegments.Length, levels.Length];
-        var resultCS = new double[outputSegments.Length, levels.Length];
-        var resultCSed = new double[outputSegments.Length, levels.Length];
+        var resultC = new double[outputSegments.Length, outputTimeLevels.Length];
+        var resultCS = new double[outputSegments.Length, outputTimeLevels.Length];
+        var resultCSed = new double[outputSegments.Length, outputTimeLevels.Length];
 
-        var current = new Level(segmentCount);
-        var next = new Level(segmentCount);
+        var current = new State(segmentCount);
+        var next = new State(segmentCount);
 
-        int output = 0;
-        for (int j = 0; output < levels.Length; j++)
+        int k = 0;
+        for (int j = 0; k < outputTimeLevels.Length; j++)
         {
             if (j > 0)
             {
                 IncrementTimeForward(j - 1, current, next);
                 (current, next) = (next, current);
             }
-            if (levels[output] == j)
+            if (outputTimeLevels[k] == j)
             {
                 for (int s = 0; s < outputSegments.Length; s++)
                 {
                     int i = outputSegments[s];
-                    resultC[s, output] = current.C[i];
-                    resultCS[s, output] = current.CS[i];
-                    resultCSed[s, output] = current.Csed[i];
+                    resultC[s, k] = current.C[i];
+                    resultCS[s, k] = current.CS[i];
+                    resultCSed[s, k] = current.CSed[i];
                 }
-                output++;
+                k++;
             }
         }
 
-        return new SimulationResult(resultC, resultCS, resultCSed, outputSegments, levels);
+        return new SimulationResult(resultC, resultCS, resultCSed, outputSegments, outputTimeLevels);
     }
 
-    /// <summary>Main-channel, storage-zone and sediment concentrations at one time level.</summary>
-    private sealed class Level(int segmentCount)
+    /// <summary>Main-channel, storage-zone and streambed-sediment concentrations at one time level.</summary>
+    private sealed class State(int segmentCount)
     {
         public readonly double[] C = new double[segmentCount];
         public readonly double[] CS = new double[segmentCount];
-        public readonly double[] Csed = new double[segmentCount];
+        public readonly double[] CSed = new double[segmentCount];
     }
 
-    private double UpstreamConcentration(int j) =>
-        j < upstreamBoundary.Length ? upstreamBoundary[j] : 0;
+    private double UpstreamConcentrationAt(int j) =>
+        j < upstreamConcentration.Length ? upstreamConcentration[j] : 0;
 
     /// <summary>
     /// Advances <paramref name="current"/> at time level <paramref name="j"/>
@@ -361,37 +361,37 @@ public class Stream
     /// (17) as it goes; the backward sweep finishes each C[i] and applies
     /// equations (25) and (26) to the same segment.
     /// </summary>
-    private void IncrementTimeForward(int j, Level current, Level next)
+    private void IncrementTimeForward(int j, State current, State next)
     {
         int n = segmentCount;
         int last = n - 1;
-        double[] c = current.C, cs = current.CS, sed = current.Csed;
-        double[] x = next.C, nextCS = next.CS, nextSed = next.Csed;
-        double[] el = explicitLower, ec = explicitCentre, eu = explicitUpper;
-        double[] sub = subDiagonal, mu = modifiedUpper, rp = reciprocalPivot;
-        double sw = storageWeight, dw = sedimentWeight, source = sourceTerm;
+        double[] c = current.C, cs = current.CS, cSed = current.CSed;
+        double[] nextC = next.C, nextCS = next.CS, nextCSed = next.CSed;
+        double[] exLower = explicitLower, exDiagonal = explicitDiagonal, exUpper = explicitUpper;
+        double[] imLower = implicitLower, modUpper = modifiedUpper, recPivot = reciprocalPivot;
+        double stoWeight = storageWeight, sedWeight = sedimentWeight, source = sourceTerm;
 
-        double rhs = ec[0] * c[0] + eu[0] * c[1] + sw * cs[0] + dw * sed[0] + source
-                     + upstreamTerm * (UpstreamConcentration(j) + UpstreamConcentration(j + 1));
-        x[0] = rhs * rp[0];
+        double rhs = exDiagonal[0] * c[0] + exUpper[0] * c[1] + stoWeight * cs[0] + sedWeight * cSed[0] + source
+                     + upstreamWeight * (UpstreamConcentrationAt(j) + UpstreamConcentrationAt(j + 1));
+        nextC[0] = rhs * recPivot[0];
         for (int i = 1; i < last; i++)
         {
-            rhs = el[i] * c[i - 1] + ec[i] * c[i] + eu[i] * c[i + 1]
-                  + sw * cs[i] + dw * sed[i] + source;
-            x[i] = (rhs - sub[i] * x[i - 1]) * rp[i];
+            rhs = exLower[i] * c[i - 1] + exDiagonal[i] * c[i] + exUpper[i] * c[i + 1]
+                  + stoWeight * cs[i] + sedWeight * cSed[i] + source;
+            nextC[i] = (rhs - imLower[i] * nextC[i - 1]) * recPivot[i];
         }
-        rhs = el[last] * c[last - 1] + ec[last] * c[last]
-              + sw * cs[last] + dw * sed[last] + source + downstreamTerm;
-        x[last] = (rhs - sub[last] * x[last - 1]) * rp[last];
+        rhs = exLower[last] * c[last - 1] + exDiagonal[last] * c[last]
+              + stoWeight * cs[last] + sedWeight * cSed[last] + source + downstreamTerm;
+        nextC[last] = (rhs - imLower[last] * nextC[last - 1]) * recPivot[last];
 
-        double so = storageOld, sc = storageFromC, sk = storageConstant;
-        double ho = sedimentOld, hc = sedimentFromC;
+        double stoOld = storageOld, stoFromC = storageFromC, stoTerm = storageTerm;
+        double sedOld = sedimentOld, sedFromC = sedimentFromC;
         for (int i = last; i >= 0; i--)
         {
-            if (i < last) x[i] -= mu[i] * x[i + 1];
-            double sum = c[i] + x[i];
-            nextCS[i] = so * cs[i] + sc * sum + sk;
-            nextSed[i] = ho * sed[i] + hc * sum;
+            if (i < last) nextC[i] -= modUpper[i] * nextC[i + 1];
+            double sum = c[i] + nextC[i];
+            nextCS[i] = stoOld * cs[i] + stoFromC * sum + stoTerm;
+            nextCSed[i] = sedOld * cSed[i] + sedFromC * sum;
         }
     }
 }
