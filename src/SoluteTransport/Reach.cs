@@ -92,7 +92,8 @@ public class Reach
     /// <exception cref="ArgumentException">
     /// Thrown when <paramref name="dx"/> or <paramref name="dt"/> is not
     /// positive, when the reach holds fewer than two segments or the duration
-    /// less than one time step, when A is not positive, when D, QLin or QLout
+    /// less than one time step, when either count exceeds the largest array
+    /// length, when A is not positive, when D, QLin or QLout
     /// is negative, when the flow rate is negative at the upstream boundary or
     /// any segment centre, when AS is not positive while Alpha is non-zero, or
     /// when D is zero while <paramref name="downstreamDispersiveFlux"/> is
@@ -121,8 +122,7 @@ public class Reach
         if (downstreamDispersiveFlux != 0 && parameters.D == 0)
             throw new ArgumentException("D must be positive when the downstream dispersive flux is non-zero.", nameof(downstreamDispersiveFlux));
 
-        segmentCount = (int)Math.Round(reachLength / dx);
-        timeStepCount = (int)Math.Round(duration / dt);
+        (segmentCount, timeStepCount) = ReachGrid.For(reachLength, duration, dt, dx);
         if (segmentCount < 2)
             throw new ArgumentException("reachLength must hold at least two segments of length dx.", nameof(reachLength));
         if (timeStepCount < 1)
